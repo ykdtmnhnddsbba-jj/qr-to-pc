@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>QRをPCに表示</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+<style>
+#qr{background:#fff;border-radius:8px;width:260px;max-width:100%;padding:8px}#qr svg{display:block;width:100%;height:auto}
+.pair{display:flex;gap:24px;align-items:center;flex-wrap:wrap}.pair ol{flex:1 1 240px;margin:0;padding-left:1.4em}
+#list{list-style:none;margin:8px 0 0;padding:0}#list li{border-top:1px solid var(--line);padding:10px 0}
+#list a{font-weight:600;overflow-wrap:anywhere}#list .sub{overflow-wrap:anywhere;display:block;line-height:1.5}
+</style>
+</head>
+<body>
+<main>
+  <div class="row"><h1>QRをPCに表示</h1><div id="state" class="state" role="status">接続中</div></div>
+  <p class="sub">このタブを開いたままにしておくと、スマホで読んだQRのサイトが新しいタブで開きます。</p>
+
+  <section id="moved" class="warn" hidden>
+    <p>別のタブで待ち受けているので、このタブは止めました。</p>
+    <button id="takeover">このタブで待ち受ける</button>
+  </section>
+
+  <section id="blocked" class="warn" role="alert" hidden>
+    <h2>Chromeがポップアップを止めました</h2>
+    <p>アドレスバー右端のアイコンを押して「ポップアップとリダイレクトを常に許可」を選んでください。最初の1回だけです。</p>
+    <p>今回のサイト: <a id="blockedLink" target="_blank" rel="noopener noreferrer" style="overflow-wrap:anywhere"></a></p>
+  </section>
+
+  <section>
+    <div class="row"><h2>スマホをつなぐ</h2><button id="togglePair" aria-controls="pair"></button></div>
+    <div id="pair">
+      <div class="pair">
+        <div id="qr" role="img" aria-label="ペアリング用QRコード"></div>
+        <ol>
+          <li>スマホのカメラでこのQRを読む</li>
+          <li>開いたページでカメラを許可する</li>
+          <li>そのページをホーム画面に追加しておくと、次からすぐ使える</li>
+        </ol>
+      </div>
+      <p class="sub">このQRを読んだ人は、このPCでサイトを開けるようになります。人には見せないでください。</p>
+      <button id="reset">ペアリングを作り直す</button>
+    </div>
+  </section>
+
+  <section>
+    <div class="row"><h2>読んだサイト</h2><button id="clear">履歴を消す</button></div>
+    <p id="empty" class="sub">まだありません。</p>
+    <ul id="list"></ul>
+  </section>
+</main>
+<script src="vendor/qrcode.js"></script>
+<script type="module">
+import { RELAY } from "./config.js";
+import { newKey, isKey, openRoom, webUrl, store } from "./common.js";
+const $ = (id) => document.getElementById(id);
+
+let key = store.get("qr2pc.key");
+if (!isKey(key)) { key = newKey(); store.set("qr2pc.key", key); }
+let room, ws, retry = 0, retryTimer, lastSeen = 0, stopped = false;
+
+/* ---- 接続 ---- */
+function setState(ok, text) { $("state").classList.toggle("ok", ok); $("state").textContent = text; }
+
+function connect() {
+  clearTimeout(retryTimer);
+  const old = ws;
+  ws = null;
+  try { old?.close(); } catch {}
+  if (stopped) return;
+  setState(false, "接続中");
+  const sock = new WebSocket(RELAY.replace(/^http/, "ws") + "/listen/" + room.id);
+  ws = sock;
+  lastSeen = Date.now();
+  sock.onopen = () => { if (ws === sock) { retry = 0; lastSeen = Date.now(); setState(true, "待ち受け中"); } };
+  sock.onmessage = (e) => { if (ws === sock) { lastSeen = Date.now(); if (e.data !== "pong") receive(sock, e.data); } };
+  sock.onclose = (e) => {
+    if (ws !== sock) return;
+    ws = null;
+    if (e.code === 4001) { stopped = true; $("moved").hidden = false; setState(false, "停止中"); return; }
+    setState(false, "再接続中");
+    retryTimer = setTimeout(connect, Math.min(30000, 1000 * 2 ** retry++));
+  };
+}
+// スリープ復帰などで切れたまま気づかないのを防ぐ
+setInterval(() => {
+  if (!ws || stopped) return;
+  if (Date.now() - lastSeen > 90000) return connect();
+  if (ws.readyState === 1) ws.send("ping");
+}, 25000);
+const wake = () => { if (!stopped && !ws) connect(); };
+addEventListener("online", wake);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) wake(); });
+$("takeover").onclick = () => { stopped = false; $("moved").hidden = true; connect(); };
+
+/* ---- 受信 ---- */
+async function receive(sock, raw) {
+  const { id, data } = JSON.parse(raw);
+  const ack = (status) => sock.send(JSON.stringify({ id, status }));
+  let msg;
+  try { msg = await room.unseal(data); } catch { return ack("rejected"); }
+  if (msg.type === "hello") { store.set("qr2pc.paired", "1"); showPair(false); return ack("ok"); }
+  const url = msg.type === "url" && webUrl(msg.url);
+  if (!url) return ack("rejected");
+  addHistory(url);
+  const w = window.open("about:blank", "_blank");
+  if (w) { w.opener = null; w.location.replace(url); }
+  else { $("blockedLink").href = url; $("blockedLink").textContent = url; }
+  $("blocked").hidden = !!w;
+  ack(w ? "opened" : "blocked");
+}
+
+/* ---- ペアリングQR ---- */
+function drawQr() {
+  const qr = qrcode(0, "M");
+  qr.addData(new URL("scan.html", location.href).href.split("#")[0] + "#k=" + key);
+  qr.make();
+  $("qr").innerHTML = qr.createSvgTag({ cellSize: 4, margin: 8, scalable: true });
+}
+function showPair(on) {
+  $("pair").hidden = !on;
+  $("togglePair").textContent = on ? "QRを隠す" : "QRを表示";
+  $("togglePair").setAttribute("aria-expanded", on);
+}
+$("togglePair").onclick = () => showPair($("pair").hidden);
+$("reset").onclick = async () => {
+  if (!confirm("今つながっているスマホは使えなくなります。作り直しますか？")) return;
+  key = newKey(); store.set("qr2pc.key", key); store.set("qr2pc.paired", "");
+  room = await openRoom(key); stopped = false; $("moved").hidden = true;
+  drawQr(); connect();
+};
+
+/* ---- 履歴（このPCのブラウザにだけ保存） ---- */
+let history = [];
+try { history = JSON.parse(store.get("qr2pc.history")) || []; } catch {}
+function renderHistory() {
+  $("empty").hidden = history.length > 0; $("clear").hidden = !history.length;
+  $("list").replaceChildren(...history.map(({ url, at }) => {
+    const li = document.createElement("li"), a = document.createElement("a"), s = document.createElement("span");
+    a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = new URL(url).host;
+    s.className = "sub"; s.textContent = new Date(at).toLocaleString("ja-JP", { dateStyle: "short", timeStyle: "short" }) + "　" + url;
+    li.append(a, s); return li;
+  }));
+}
+function addHistory(url) {
+  history = [{ url, at: Date.now() }, ...history.filter((h) => h.url !== url)].slice(0, 100);
+  store.set("qr2pc.history", JSON.stringify(history)); renderHistory();
+}
+$("clear").onclick = () => { if (confirm("履歴を全部消しますか？")) { history = []; store.set("qr2pc.history", "[]"); renderHistory(); } };
+
+room = await openRoom(key);
+drawQr(); showPair(!store.get("qr2pc.paired")); renderHistory(); connect();
+</script>
+</body>
+</html>

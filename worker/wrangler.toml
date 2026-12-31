@@ -1,0 +1,16 @@
+name = "qr-to-pc"
+main = "src/index.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+# この画面からの接続だけ受け付ける（カンマ区切り）
+ALLOWED_ORIGINS = "https://ykdtmnhnddsbba-jj.github.io"
+
+[[durable_objects.bindings]]
+name = "ROOM"
+class_name = "Room"
+
+# 無料プランで使えるのは SQLite 版の Durable Object
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Room"]
